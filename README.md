@@ -114,7 +114,7 @@ graph TB
 
 ```bash
 # Clone the repository
-git clone https://github.com/codewithriza/AGNT-LOCK.git
+git clone https://github.com/rizamohamedt/AGNT-LOCK.git
 cd AGNT-LOCK
 
 # Install dependencies
