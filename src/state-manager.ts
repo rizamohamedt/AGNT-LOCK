@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
@@ -51,55 +52,54 @@ const MAX_INTENT_LOG_SIZE = 500;
 // ─── State Manager ──────────────────────────────────────────────────────────
 
 export class AgentLockStateManager {
-  private statePath: string;
-  private state: AgentLockState;
+  private readonly statePath: string;
 
   constructor(repoRoot?: string) {
     const root = repoRoot ?? process.cwd();
     const stateDir = path.join(root, STATE_DIR);
     this.statePath = path.join(stateDir, STATE_FILE);
 
-    // Ensure .agentlock directory exists
-    if (!fs.existsSync(stateDir)) {
-      fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(stateDir, { recursive: true });
+    if (!fs.existsSync(this.statePath)) {
+      this.initializeState();
     }
-
-    // Load or initialize state
-    this.state = this.loadState();
   }
 
   // ─── Persistence ────────────────────────────────────────────────────────
 
-  private loadState(): AgentLockState {
-    if (fs.existsSync(this.statePath)) {
-      try {
-        const raw = fs.readFileSync(this.statePath, "utf-8");
-        const parsed = JSON.parse(raw) as AgentLockState;
-        // Purge expired locks on load
-        this.purgeExpiredLocks(parsed);
-        return parsed;
-      } catch {
-        // Corrupted state file — reinitialize
-        return this.createFreshState();
-      }
-    }
-    return this.createFreshState();
-  }
-
-  private createFreshState(): AgentLockState {
+  private initializeState(): void {
     const state: AgentLockState = {
       version: "1.0.0",
       active_locks: {},
       intent_log: [],
       session_id: this.generateSessionId(),
     };
-    this.persist(state);
+    try {
+      fs.writeFileSync(this.statePath, JSON.stringify(state, null, 2), { flag: "wx" });
+    } catch (error) {
+      // A second manager may have created the session first.
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
+
+  private loadState(): AgentLockState {
+    // Never replace unreadable state with an empty session.
+    const state = JSON.parse(fs.readFileSync(this.statePath, "utf8")) as AgentLockState;
+    this.purgeExpiredLocks(state);
     return state;
   }
 
-  private persist(state?: AgentLockState): void {
-    const s = state ?? this.state;
-    fs.writeFileSync(this.statePath, JSON.stringify(s, null, 2), "utf-8");
+  private persist(state: AgentLockState): void {
+    // Readers should see a complete snapshot while another manager saves.
+    const temp = `${this.statePath}.${randomUUID()}.tmp`;
+    const mode = fs.statSync(this.statePath).mode & 0o777;
+    try {
+      fs.writeFileSync(temp, JSON.stringify(state, null, 2), { flag: "wx", mode });
+      fs.renameSync(temp, this.statePath);
+    } catch (error) {
+      fs.rmSync(temp, { force: true });
+      throw error;
+    }
   }
 
   private generateSessionId(): string {
@@ -129,7 +129,7 @@ export class AgentLockStateManager {
         filepath,
         intent: `[AUTO-EXPIRED] ${lock.intent}`,
         action: "release",
-        timestamp: now,
+        timestamp: lock.expires_at,
       });
       delete state.active_locks[filepath];
     }
@@ -153,11 +153,10 @@ export class AgentLockStateManager {
     intent: string,
     ttlMs: number = DEFAULT_LOCK_TTL_MS
   ): LockResult {
-    // Purge expired locks first
-    this.purgeExpiredLocks(this.state);
+    const state = this.loadState();
 
     const normalizedPath = path.normalize(filepath);
-    const existing = this.state.active_locks[normalizedPath];
+    const existing = state.active_locks[normalizedPath];
 
     // Check if already locked by another agent
     if (existing && existing.agent_name !== agentName) {
@@ -178,10 +177,10 @@ export class AgentLockStateManager {
       expires_at: new Date(now.getTime() + ttlMs).toISOString(),
     };
 
-    this.state.active_locks[normalizedPath] = lock;
+    state.active_locks[normalizedPath] = lock;
 
     // Log the intent
-    this.state.intent_log.push({
+    state.intent_log.push({
       agent_name: agentName,
       filepath: normalizedPath,
       intent,
@@ -190,13 +189,13 @@ export class AgentLockStateManager {
     });
 
     // Trim intent log
-    if (this.state.intent_log.length > MAX_INTENT_LOG_SIZE) {
-      this.state.intent_log = this.state.intent_log.slice(
+    if (state.intent_log.length > MAX_INTENT_LOG_SIZE) {
+      state.intent_log = state.intent_log.slice(
         -MAX_INTENT_LOG_SIZE
       );
     }
 
-    this.persist();
+    this.persist(state);
 
     return {
       success: true,
@@ -209,10 +208,10 @@ export class AgentLockStateManager {
    * Release a lock on a file. Commits the intent to session history.
    */
   releaseLock(filepath: string, agentName?: string): LockResult {
-    this.purgeExpiredLocks(this.state);
+    const state = this.loadState();
 
     const normalizedPath = path.normalize(filepath);
-    const existing = this.state.active_locks[normalizedPath];
+    const existing = state.active_locks[normalizedPath];
 
     if (!existing) {
       return {
@@ -231,7 +230,7 @@ export class AgentLockStateManager {
     }
 
     // Log the release
-    this.state.intent_log.push({
+    state.intent_log.push({
       agent_name: existing.agent_name,
       filepath: normalizedPath,
       intent: `[COMPLETED] ${existing.intent}`,
@@ -240,16 +239,16 @@ export class AgentLockStateManager {
     });
 
     // Remove the lock
-    delete this.state.active_locks[normalizedPath];
+    delete state.active_locks[normalizedPath];
 
     // Trim intent log
-    if (this.state.intent_log.length > MAX_INTENT_LOG_SIZE) {
-      this.state.intent_log = this.state.intent_log.slice(
+    if (state.intent_log.length > MAX_INTENT_LOG_SIZE) {
+      state.intent_log = state.intent_log.slice(
         -MAX_INTENT_LOG_SIZE
       );
     }
 
-    this.persist();
+    this.persist(state);
 
     return {
       success: true,
@@ -262,15 +261,14 @@ export class AgentLockStateManager {
    * Get the full repository coordination state.
    */
   getRepoState(): RepoState {
-    this.purgeExpiredLocks(this.state);
-    this.persist();
+    const state = this.loadState();
 
-    const locks = Object.values(this.state.active_locks);
+    const locks = Object.values(state.active_locks);
     const agents = [...new Set(locks.map((l) => l.agent_name))];
-    const recentIntents = this.state.intent_log.slice(-20);
+    const recentIntents = state.intent_log.slice(-20);
 
     return {
-      session_id: this.state.session_id,
+      session_id: state.session_id,
       total_active_locks: locks.length,
       active_locks: locks,
       recent_intents: recentIntents,
@@ -282,11 +280,12 @@ export class AgentLockStateManager {
    * Force-release all locks (emergency reset).
    */
   releaseAllLocks(): { released: number; message: string } {
-    const count = Object.keys(this.state.active_locks).length;
+    const state = this.loadState();
+    const count = Object.keys(state.active_locks).length;
     const now = new Date().toISOString();
 
-    for (const [filepath, lock] of Object.entries(this.state.active_locks)) {
-      this.state.intent_log.push({
+    for (const [filepath, lock] of Object.entries(state.active_locks)) {
+      state.intent_log.push({
         agent_name: lock.agent_name,
         filepath,
         intent: `[FORCE-RELEASED] ${lock.intent}`,
@@ -295,8 +294,8 @@ export class AgentLockStateManager {
       });
     }
 
-    this.state.active_locks = {};
-    this.persist();
+    state.active_locks = {};
+    this.persist(state);
 
     return {
       released: count,

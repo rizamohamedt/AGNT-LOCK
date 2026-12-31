@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { AgentLockStateManager } from "../src/state-manager.js";
@@ -161,6 +161,32 @@ describe("AgentLockStateManager", () => {
   // ─── Test 7: Get Repo State ─────────────────────────────────────────────
 
   describe("get_repo_state", () => {
+    it("observes another manager's changes without rewriting the state file", () => {
+      const reader = createManager();
+      const writer = createManager();
+      const file = path.join(TEST_DIR, ".agentlock", "state.json");
+      const { lock } = writer.acquireLock("a.ts", "writer", "Edit A");
+      fs.utimesSync(file, 1, 1);
+      const modified = fs.statSync(file).mtimeMs;
+
+      expect(reader.getRepoState().active_locks).toEqual([lock]);
+      expect(fs.statSync(file).mtimeMs).toBe(modified);
+      expect(writer.releaseLock("a.ts", "writer").success).toBe(true);
+      expect(reader.getRepoState().active_locks).toEqual([]);
+      const { recent_intents } = createManager().getRepoState();
+      expect(recent_intents.map((entry) => entry.action)).toEqual(["acquire", "release"]);
+    });
+
+    it("does not replace unreadable state with an empty session", () => {
+      const reader = createManager();
+      const file = path.join(TEST_DIR, ".agentlock", "state.json");
+      fs.writeFileSync(file, "{");
+
+      expect(() => reader.getRepoState()).toThrow(SyntaxError);
+      expect(() => createManager().acquireLock("a.ts", "sam", "Edit A")).toThrow(SyntaxError);
+      expect(fs.readFileSync(file, "utf8")).toBe("{");
+    });
+
     it("should return accurate repo state with active locks and agents", () => {
       const manager = createManager();
 
@@ -177,6 +203,22 @@ describe("AgentLockStateManager", () => {
       expect(state.agents_active).toContain("roo-code");
       expect(state.active_locks).toHaveLength(3);
       expect(state.recent_intents.length).toBeGreaterThanOrEqual(3);
+    });
+  });
+
+  describe("managers sharing a repository", () => {
+    it("checks ownership and preserves unrelated locks across successive writes", () => {
+      const first = createManager();
+      const second = createManager();
+      first.acquireLock("a.ts", "alex", "Edit A");
+      const conflict = second.acquireLock("a.ts", "sam", "Replace A");
+      expect(conflict.blocked_by?.agent_name).toBe("alex");
+
+      second.acquireLock("b.ts", "sam", "Edit B");
+      expect(first.releaseLock("a.ts", "alex").success).toBe(true);
+      expect(second.getRepoState().agents_active).toEqual(["sam"]);
+      expect(first.releaseAllLocks().released).toBe(1);
+      expect(second.getRepoState().total_active_locks).toBe(0);
     });
   });
 
@@ -205,6 +247,36 @@ describe("AgentLockStateManager", () => {
   // ─── Test 9: Lock Expiry ────────────────────────────────────────────────
 
   describe("lock expiry", () => {
+    it("shows expiry without writing and records it once on the next change", () => {
+      vi.useFakeTimers();
+      try {
+        const writer = createManager();
+        const reader = createManager();
+        const { lock } = writer.acquireLock("a.ts", "alex", "Edit A", 1000);
+        const file = path.join(TEST_DIR, ".agentlock", "state.json");
+        const original = fs.readFileSync(file, "utf8");
+
+        vi.advanceTimersByTime(1500);
+        const expired = reader.getRepoState();
+        expect(expired.active_locks).toEqual([]);
+        expect(expired.recent_intents.at(-1)).toMatchObject({
+          action: "release",
+          timestamp: lock!.expires_at,
+        });
+        vi.advanceTimersByTime(1000);
+        expect(reader.getRepoState()).toEqual(expired);
+        expect(fs.readFileSync(file, "utf8")).toBe(original);
+
+        expect(writer.acquireLock("a.ts", "sam", "Edit A").success).toBe(true);
+        const saved = reader.getRepoState();
+        expect(saved.recent_intents.map((entry) => entry.action))
+          .toEqual(["acquire", "release", "acquire"]);
+        expect(saved.agents_active).toEqual(["sam"]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("should auto-expire locks after TTL", () => {
       const manager = createManager();
 

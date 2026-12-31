@@ -375,4 +375,4 @@ node dist/cli.js status
 
 ## Coordination limits
 
-Locks are advisory records, not operating-system file locks. They cannot prevent an editor or agent from writing directly to a file. Each state-manager instance loads its own in-memory state and writes a JSON file; separate server processes do not atomically synchronize lock acquisition. Do not treat independent instances as a cross-process exclusion guarantee. See [`src/state-manager.ts`](src/state-manager.ts).
+Locks are advisory. Editors can still write directly to files. Each operation reads the latest saved state. Checking status leaves the state file untouched, and the next successful write records any expired locks. Two simultaneous writers can still read the same snapshot and overwrite each other's changes. See [`src/state-manager.ts`](src/state-manager.ts).
