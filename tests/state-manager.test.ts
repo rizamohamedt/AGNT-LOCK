@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { performance } from "node:perf_hooks";
+import { withWriterLock } from "../src/writer-lock.js";
 import { AgentLockStateManager } from "../src/state-manager.js";
 
 // ─── Test Helpers ────────────────────────────────────────────────────────────
@@ -222,6 +224,51 @@ describe("AgentLockStateManager", () => {
     });
   });
 
+  describe("writer cleanup", () => {
+    it("keeps the saved state and releases the writer after an exception", () => {
+      const manager = createManager();
+      manager.acquireLock("a.ts", "alex", "first");
+      const file = path.join(TEST_DIR, ".agentlock", "state.json");
+      const before = fs.readFileSync(file, "utf8");
+      expect(() => withWriterLock(file, (temp) => {
+        fs.writeFileSync(temp, "partial");
+        throw new Error("interrupted save");
+      })).toThrow("interrupted save");
+      expect(fs.readFileSync(file, "utf8")).toBe(before);
+      expect(fs.readdirSync(path.dirname(file))).toEqual(["state.json"]);
+      expect(manager.releaseLock("a.ts", "alex").success).toBe(true);
+    });
+
+    it("times out without stealing a live writer or changing its snapshot", () => {
+      const manager = createManager();
+      const file = path.join(TEST_DIR, ".agentlock", "state.json");
+      withWriterLock(file, (temp) => {
+        const clock = vi.spyOn(performance, "now").mockReturnValueOnce(0).mockReturnValue(6000);
+        try {
+          expect(() => manager.acquireLock("a.ts", "sam", "second")).toThrow(/Timed out/);
+        } finally {
+          clock.mockRestore();
+        }
+        expect(fs.existsSync(path.dirname(temp))).toBe(true);
+        expect(manager.getRepoState().total_active_locks).toBe(0);
+      });
+      expect(fs.readdirSync(path.dirname(file))).toEqual(["state.json"]);
+      expect(manager.acquireLock("a.ts", "alex", "first").success).toBe(true);
+    });
+
+    it("leaves the last committed state unchanged after failed ownership checks", () => {
+      const manager = createManager();
+      manager.acquireLock("a.ts", "alex", "first");
+      const file = path.join(TEST_DIR, ".agentlock", "state.json");
+      fs.utimesSync(file, 1, 1);
+      const before = fs.statSync(file).mtimeMs;
+      expect(manager.releaseLock("a.ts", "sam").success).toBe(false);
+      expect(manager.acquireLock("a.ts", "sam", "second").success).toBe(false);
+      expect(fs.statSync(file).mtimeMs).toBe(before);
+      expect(manager.getRepoState().recent_intents).toHaveLength(1);
+    });
+  });
+
   // ─── Test 8: Force Release All ──────────────────────────────────────────
 
   describe("force_release_all", () => {
@@ -277,27 +324,21 @@ describe("AgentLockStateManager", () => {
       }
     });
 
-    it("should auto-expire locks after TTL", () => {
-      const manager = createManager();
-
-      // Acquire with a very short TTL (1ms)
-      manager.acquireLock("src/expired.ts", "old-agent", "Old task", 1);
-
-      // Wait a tiny bit for expiry
-      const start = Date.now();
-      while (Date.now() - start < 10) {
-        // busy wait
+    it("refreshes the expiry when the same owner renews a lock", () => {
+      vi.useFakeTimers();
+      try {
+        const manager = createManager();
+        manager.acquireLock("src/a.ts", "alex", "first", 1000);
+        vi.advanceTimersByTime(750);
+        manager.acquireLock("src/a.ts", "alex", "renewed", 1000);
+        vi.advanceTimersByTime(500);
+        expect(manager.acquireLock("src/a.ts", "sam", "next").blocked_by?.intent)
+          .toBe("renewed");
+        vi.advanceTimersByTime(501);
+        expect(manager.acquireLock("src/a.ts", "sam", "next").success).toBe(true);
+      } finally {
+        vi.useRealTimers();
       }
-
-      // Another agent should now be able to lock it (expired lock gets purged)
-      const result = manager.acquireLock(
-        "src/expired.ts",
-        "new-agent",
-        "New task"
-      );
-
-      expect(result.success).toBe(true);
-      expect(result.lock!.agent_name).toBe("new-agent");
     });
   });
 });

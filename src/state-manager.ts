@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { withWriterLock } from "./writer-lock.js";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -61,25 +61,22 @@ export class AgentLockStateManager {
 
     fs.mkdirSync(stateDir, { recursive: true });
     if (!fs.existsSync(this.statePath)) {
-      this.initializeState();
+      withWriterLock(this.statePath, (temp) => {
+        if (!fs.existsSync(this.statePath)) this.initializeState(temp);
+      });
     }
   }
 
   // ─── Persistence ────────────────────────────────────────────────────────
 
-  private initializeState(): void {
+  private initializeState(temp: string): void {
     const state: AgentLockState = {
       version: "1.0.0",
       active_locks: {},
       intent_log: [],
       session_id: this.generateSessionId(),
     };
-    try {
-      fs.writeFileSync(this.statePath, JSON.stringify(state, null, 2), { flag: "wx" });
-    } catch (error) {
-      // A second manager may have created the session first.
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    }
+    this.persist(state, temp, 0o666);
   }
 
   private loadState(): AgentLockState {
@@ -89,17 +86,25 @@ export class AgentLockStateManager {
     return state;
   }
 
-  private persist(state: AgentLockState): void {
-    // Readers should see a complete snapshot while another manager saves.
-    const temp = `${this.statePath}.${randomUUID()}.tmp`;
-    const mode = fs.statSync(this.statePath).mode & 0o777;
-    try {
-      fs.writeFileSync(temp, JSON.stringify(state, null, 2), { flag: "wx", mode });
-      fs.renameSync(temp, this.statePath);
-    } catch (error) {
-      fs.rmSync(temp, { force: true });
-      throw error;
-    }
+  private persist(
+    state: AgentLockState,
+    temp: string,
+    mode = fs.statSync(this.statePath).mode & 0o777
+  ): void {
+    state.intent_log = state.intent_log.slice(-MAX_INTENT_LOG_SIZE);
+    fs.writeFileSync(temp, JSON.stringify(state, null, 2), { flag: "wx", mode });
+    fs.renameSync(temp, this.statePath);
+  }
+
+  private update<T extends LockResult | { released: number }>(
+    change: (state: AgentLockState) => T
+  ): T {
+    return withWriterLock(this.statePath, (temp) => {
+      const state = this.loadState();
+      const result = change(state);
+      if ("released" in result || result.success) this.persist(state, temp);
+      return result;
+    });
   }
 
   private generateSessionId(): string {
@@ -153,8 +158,18 @@ export class AgentLockStateManager {
     intent: string,
     ttlMs: number = DEFAULT_LOCK_TTL_MS
   ): LockResult {
-    const state = this.loadState();
+    return this.update((state) =>
+      this.tryAcquire(state, filepath, agentName, intent, ttlMs)
+    );
+  }
 
+  private tryAcquire(
+    state: AgentLockState,
+    filepath: string,
+    agentName: string,
+    intent: string,
+    ttlMs: number
+  ): LockResult {
     const normalizedPath = path.normalize(filepath);
     const existing = state.active_locks[normalizedPath];
 
@@ -188,15 +203,6 @@ export class AgentLockStateManager {
       timestamp: now.toISOString(),
     });
 
-    // Trim intent log
-    if (state.intent_log.length > MAX_INTENT_LOG_SIZE) {
-      state.intent_log = state.intent_log.slice(
-        -MAX_INTENT_LOG_SIZE
-      );
-    }
-
-    this.persist(state);
-
     return {
       success: true,
       message: `✅ Lock acquired on "${normalizedPath}" by "${agentName}". Expires at ${lock.expires_at}.`,
@@ -208,8 +214,10 @@ export class AgentLockStateManager {
    * Release a lock on a file. Commits the intent to session history.
    */
   releaseLock(filepath: string, agentName?: string): LockResult {
-    const state = this.loadState();
+    return this.update((state) => this.tryRelease(state, filepath, agentName));
+  }
 
+  private tryRelease(state: AgentLockState, filepath: string, agentName?: string): LockResult {
     const normalizedPath = path.normalize(filepath);
     const existing = state.active_locks[normalizedPath];
 
@@ -241,15 +249,6 @@ export class AgentLockStateManager {
     // Remove the lock
     delete state.active_locks[normalizedPath];
 
-    // Trim intent log
-    if (state.intent_log.length > MAX_INTENT_LOG_SIZE) {
-      state.intent_log = state.intent_log.slice(
-        -MAX_INTENT_LOG_SIZE
-      );
-    }
-
-    this.persist(state);
-
     return {
       success: true,
       message: `🔓 Lock released on "${normalizedPath}" (was held by "${existing.agent_name}").`,
@@ -280,26 +279,26 @@ export class AgentLockStateManager {
    * Force-release all locks (emergency reset).
    */
   releaseAllLocks(): { released: number; message: string } {
-    const state = this.loadState();
-    const count = Object.keys(state.active_locks).length;
-    const now = new Date().toISOString();
+    return this.update((state) => {
+      const count = Object.keys(state.active_locks).length;
+      const now = new Date().toISOString();
 
-    for (const [filepath, lock] of Object.entries(state.active_locks)) {
-      state.intent_log.push({
-        agent_name: lock.agent_name,
-        filepath,
-        intent: `[FORCE-RELEASED] ${lock.intent}`,
-        action: "release",
-        timestamp: now,
-      });
-    }
+      for (const [filepath, lock] of Object.entries(state.active_locks)) {
+        state.intent_log.push({
+          agent_name: lock.agent_name,
+          filepath,
+          intent: `[FORCE-RELEASED] ${lock.intent}`,
+          action: "release",
+          timestamp: now,
+        });
+      }
 
-    state.active_locks = {};
-    this.persist(state);
+      state.active_locks = {};
 
-    return {
-      released: count,
-      message: `🧹 Force-released ${count} lock(s). All files are now unlocked.`,
-    };
+      return {
+        released: count,
+        message: `🧹 Force-released ${count} lock(s). All files are now unlocked.`,
+      };
+    });
   }
 }

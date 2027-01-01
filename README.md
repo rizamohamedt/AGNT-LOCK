@@ -288,9 +288,11 @@ AGNT-LOCK/
 │   ├── index.ts          # MCP server entry point (stdio transport)
 │   ├── server.ts         # MCP tool definitions (acquire, release, state)
 │   ├── state-manager.ts  # Core .agentlock state engine
+│   ├── writer-lock.ts    # Cross-process writer coordination
 │   └── cli.ts            # Color-coded CLI dashboard
 ├── tests/
-│   └── state-manager.test.ts  # Vitest unit tests (9 tests)
+│   ├── state-manager.test.ts  # Lock behavior and error handling
+│   └── contention.test.ts     # Coordinated child processes
 ├── website/              # Next.js + Tailwind landing page
 │   ├── app/
 │   │   ├── page.tsx      # Dark-mode landing page
@@ -359,6 +361,9 @@ npm install
 # Build
 npm run build
 
+# Run unit and multi-process tests
+npm test
+
 # Test the CLI
 node dist/cli.js status
 ```
@@ -373,6 +378,10 @@ node dist/cli.js status
 
 ---
 
-## Coordination limits
+## Coordination across processes
 
-Locks are advisory. Editors can still write directly to files. Each operation reads the latest saved state. Checking status leaves the state file untouched, and the next successful write records any expired locks. Two simultaneous writers can still read the same snapshot and overwrite each other's changes. See [`src/state-manager.ts`](src/state-manager.ts).
+CLI and MCP processes on the same machine serialize changes to `.agentlock/state.json`. A writer takes a short-lived directory lock before reading state, checks ownership and expiry, then atomically replaces the file. Status reads see the last complete snapshot without waiting for a writer. Two different agents requesting the same path get one winner and one blocked result.
+
+Writers wait up to five seconds for a busy transaction. If the owning process has exited, another writer can reclaim its directory and discard the unfinished snapshot. A timeout leaves the live writer alone. Retry the command after the other process finishes. The 15-minute expiry applies to file reservations, independently of this short transaction.
+
+Use a local filesystem with atomic directory renames and a shared process ID namespace. All writers must use this protocol. The reservations are advisory, so an editor can still change a file directly.
